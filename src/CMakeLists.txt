@@ -1,7 +1,9 @@
+configure_file(version.rc.in version.rc @ONLY)
 add_library(TCUNCGuard SHARED
     path_normalizer.cpp
     plugin.cpp
     plugin.def
+    "${CMAKE_CURRENT_BINARY_DIR}/version.rc"
 )
 
 target_compile_features(TCUNCGuard PRIVATE cxx_std_17)

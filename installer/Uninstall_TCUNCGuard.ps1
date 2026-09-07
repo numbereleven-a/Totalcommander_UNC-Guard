@@ -17,7 +17,7 @@ function Test-Administrator {
 function Resolve-TotalCommanderDirectory([string]$Candidate) {
     if ([string]::IsNullOrWhiteSpace($Candidate)) { return $null }
 
-    $candidate = $Candidate.Trim().Trim('"')
+    $candidate = [Environment]::ExpandEnvironmentVariables($Candidate.Trim().Trim('"'))
     if ([string]::IsNullOrWhiteSpace($candidate)) { return $null }
 
     try {
@@ -32,7 +32,7 @@ function Resolve-TotalCommanderDirectory([string]$Candidate) {
 
         $executable = Join-Path -Path $directory -ChildPath 'TOTALCMD64.EXE'
         if (Test-Path -LiteralPath $executable -PathType Leaf) {
-            return (Resolve-Path -LiteralPath $directory).Path
+            return (Resolve-Path -LiteralPath $directory).ProviderPath
         }
     } catch {
         # Registry values can contain command-line arguments or other invalid data.
@@ -129,7 +129,7 @@ $autorunTarget = Join-Path $TotalCommanderPath 'Plugins\wdx\Autorun'
 $autorunCfg = Join-Path $autorunTarget 'autorun.cfg'
 if (Test-Path -LiteralPath $autorunCfg -PathType Leaf) {
     $cfg = Read-TextFilePreservingEncoding $autorunCfg
-    $updated = [regex]::Replace($cfg.Text, '(?im)^[^\r\n]*(?:TCUNCGuard\.dll|TCUNCGuardStop)[^\r\n]*(?:\r\n|\n|\r)?', '')
+    $updated = [regex]::Replace($cfg.Text, '(?im)^[ \t]*(?:LoadLibrary[ \t]+"[^"\r\n]*[\\/]TCUNCGuard\.dll(?:64)?"|TCUNCGuardStop)[ \t]*(?:#[^\r\n]*)?(?:\r\n|\n|\r|$)', '')
     if ($updated -ne $cfg.Text) {
         $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
         $backup = "$autorunCfg.tcuncguard-uninstall-$stamp.bak"

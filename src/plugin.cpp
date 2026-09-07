@@ -297,7 +297,9 @@ extern "C" __declspec(dllexport) void __stdcall Autorun_PluginInit(
     return;
   }
 
-  RegisterStopFunction(info->adapter);
+  if (!RegisterStopFunction(info->adapter)) {
+    return;
+  }
   StartWorker(info->main_window);
 }
 

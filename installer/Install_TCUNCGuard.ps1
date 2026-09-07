@@ -56,7 +56,7 @@ function Test-Administrator {
 function Resolve-TotalCommanderDirectory([string]$Candidate) {
     if ([string]::IsNullOrWhiteSpace($Candidate)) { return $null }
 
-    $candidate = $Candidate.Trim().Trim('"')
+    $candidate = [Environment]::ExpandEnvironmentVariables($Candidate.Trim().Trim('"'))
     if ([string]::IsNullOrWhiteSpace($candidate)) { return $null }
 
     try {
@@ -71,7 +71,7 @@ function Resolve-TotalCommanderDirectory([string]$Candidate) {
 
         $executable = Join-Path -Path $directory -ChildPath 'TOTALCMD64.EXE'
         if (Test-Path -LiteralPath $executable -PathType Leaf) {
-            return (Resolve-Path -LiteralPath $directory).Path
+            return (Resolve-Path -LiteralPath $directory).ProviderPath
         }
     } catch {
         # Registry values can contain command-line arguments or other invalid data.
@@ -83,7 +83,7 @@ function Resolve-TotalCommanderDirectory([string]$Candidate) {
 function Resolve-ExistingFilePath([string]$Candidate) {
     if ([string]::IsNullOrWhiteSpace($Candidate)) { return $null }
 
-    $candidate = $Candidate.Trim().Trim('"')
+    $candidate = [Environment]::ExpandEnvironmentVariables($Candidate.Trim().Trim('"'))
     if ([string]::IsNullOrWhiteSpace($candidate)) { return $null }
 
     try {
@@ -228,7 +228,10 @@ if (-not $Mode) {
         Write-Host 'Installation mode:'
         Write-Host '  1 - Full: install/update Autorun and TCUNCGuard'
         Write-Host '  2 - Plugin only: use the existing Autorun installation'
-        $choice = Read-Host 'Choose 1 or 2'
+        do {
+            $choice = Read-Host 'Choose 1 or 2'
+            if ($choice -notin @('1', '2')) { Write-Host 'Enter 1 or 2.' }
+        } while ($choice -notin @('1', '2'))
         $Mode = if ($choice -eq '2') { 'PluginOnly' } else { 'Full' }
     }
 }
@@ -286,7 +289,7 @@ if (-not $NoElevation -and -not (Test-Administrator)) {
     try {
         $process = Start-Process powershell.exe -Verb RunAs -ArgumentList $arguments -Wait -PassThru
         $resultText = if (Test-Path -LiteralPath $elevationResultPath -PathType Leaf) {
-            Get-Content -LiteralPath $elevationResultPath -Raw
+            Get-Content -LiteralPath $elevationResultPath -Raw -Encoding UTF8
         } else {
             $null
         }
@@ -369,78 +372,101 @@ public static class TCUNCGuardIniNative {
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
     public static extern uint GetPrivateProfileString(string section, string key, string fallback,
         StringBuilder value, uint size, string file);
+    [DllImport("kernel32.dll", EntryPoint="GetPrivateProfileStringW", CharSet=CharSet.Unicode)]
+    private static extern uint GetKeysNative(string section, string key, string fallback,
+        [Out, MarshalAs(UnmanagedType.LPArray, ArraySubType=UnmanagedType.U2, SizeParamIndex=4)] char[] value, uint size, string file);
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     public static extern bool WritePrivateProfileString(string section, string key, string value, string file);
+    public static uint GetKeys(string section, char[] value, string file) {
+        return GetKeysNative(section, null, "", value, (uint)value.Length, file);
+    }
+    public static bool DeleteKey(string section, string key, string file) {
+        return WritePrivateProfileString(section, key, null, file);
+    }
 }
 '@
     }
-
-    function Get-IniValue([string]$Section, [string]$Key, [string]$File) {
-        $buffer = [Text.StringBuilder]::new(32768)
-        [void][TCUNCGuardIniNative]::GetPrivateProfileString($Section, $Key, '', $buffer, 32768, $File)
+    function Get-IniValue([string]$Section, [string]$Key) {
+        $buffer = [Text.StringBuilder]::new(65536)
+        $length = [TCUNCGuardIniNative]::GetPrivateProfileString($Section, $Key, '', $buffer, 65536, $ConfigurationPath)
+        if ($length -ge 65535) { throw "INI value is too long: [$Section] $Key" }
         return $buffer.ToString()
     }
-    function Set-IniValue([string]$Section, [string]$Key, [string]$Value, [string]$File) {
-        if (-not [TCUNCGuardIniNative]::WritePrivateProfileString($Section, $Key, $Value, $File)) {
+    function Get-IniSection([string]$Section) {
+        $buffer = [char[]]::new(65536)
+        $length = [TCUNCGuardIniNative]::GetKeys($Section, $buffer, $ConfigurationPath)
+        if ($length -ge 65534) { throw "INI section is too large: [$Section]" }
+        $values = @{}
+        foreach ($key in (([string]::new($buffer, 0, [int]$length)).Split([char]0))) {
+            if ($key) { $values[$key] = Get-IniValue $Section $key }
+        }
+        return $values
+    }
+    function Write-IniValue([string]$Section, [string]$Key, [AllowNull()][object]$Value) {
+        # Keep a genuine null for deletion; a [string] parameter coerces it to ''.
+        $success = if ($null -eq $Value) {
+            [TCUNCGuardIniNative]::DeleteKey($Section, $Key, $ConfigurationPath)
+        } else {
+            [TCUNCGuardIniNative]::WritePrivateProfileString($Section, $Key, [string]$Value, $ConfigurationPath)
+        }
+        if (-not $success) {
             $errorCode = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-            if ($errorCode) {
-                $errorMessage = [ComponentModel.Win32Exception]::new($errorCode).Message
-                throw "Could not write [$Section] $Key to '$File'. Windows error $errorCode`: $errorMessage"
+            $errorMessage = [ComponentModel.Win32Exception]::new($errorCode).Message
+            throw "Could not write [$Section] $Key to '$ConfigurationPath'. Windows error ${errorCode}: $errorMessage"
+        }
+    }
+    # Refuse before changing anything if these sections live in another file.
+    # Writing to the main INI would otherwise report success but have no effect.
+    $sections = @{}
+    foreach ($section in @('ContentPlugins', 'Searches', 'Colors')) {
+        $sections[$section] = Get-IniSection $section
+        if ($sections[$section]['RedirectSection']) {
+            throw "[$section] is redirected using RedirectSection in '$ConfigurationPath'. Automatic registration of redirected sections is not supported."
+        }
+    }
+    $plugins = $sections['ContentPlugins']
+    $registeredKey = @($plugins.Keys | Where-Object {
+        $_ -match '^\d+$' -and $plugins[$_] -match '(?i)[\\/]Autorun[\\/]Autorun\.wdx(?:64)?$'
+    } | Sort-Object { [int]$_ } | Select-Object -First 1)
+    $pluginPath = '%COMMANDER_PATH%\Plugins\wdx\Autorun\Autorun.wdx'
+    if ($registeredKey.Count) {
+        Write-IniValue 'ContentPlugins' $registeredKey[0] $pluginPath
+    } else {
+        # Snapshot first so all numeric keys and every metadata suffix move together.
+        $keys = @($plugins.Keys | Where-Object { $_ -match '^\d+(?:_.*)?$' })
+        foreach ($key in $keys) { Write-IniValue 'ContentPlugins' $key $null }
+        foreach ($key in $keys) {
+            if ($key -match '^(\d+)(.*)$') {
+                $newKey = ([string]([int]$Matches[1] + 1)) + $Matches[2]
+                Write-IniValue 'ContentPlugins' $newKey $plugins[$key]
             }
-            throw "Could not write [$Section] $Key to '$File'. Windows did not provide an error code."
         }
+        Write-IniValue 'ContentPlugins' '0' $pluginPath
     }
+    # Use a dedicated name; a user's search named Autorun must remain intact.
+    $searchName = 'TCUNCGuard_Autorun'
+    Write-IniValue 'Searches' "${searchName}_SearchFor" ''
+    Write-IniValue 'Searches' "${searchName}_SearchIn" ''
+    Write-IniValue 'Searches' "${searchName}_SearchText" ''
+    Write-IniValue 'Searches' "${searchName}_SearchFlags" '0|000002000020|||||||||0000|||'
+    Write-IniValue 'Searches' "${searchName}_plugin" '"autorun.Autorun" = 1'
 
-    $registered = $false
-    for ($i = 0; $i -le 200; $i++) {
-        if ((Get-IniValue 'ContentPlugins' "$i" $ConfigurationPath) -match '(?i)[\\/]Autorun[\\/]Autorun\.wdx') {
-            $registered = $true
-            break
-        }
-    }
-    if (-not $registered) {
-        for ($i = 200; $i -ge 0; $i--) {
-            $pluginValue = Get-IniValue 'ContentPlugins' "$i" $ConfigurationPath
-            if (-not $pluginValue) { continue }
-            Set-IniValue 'ContentPlugins' ([string]($i + 1)) $pluginValue $ConfigurationPath
-            foreach ($suffix in @('_detect', '_date', '_flags')) {
-                $metadata = Get-IniValue 'ContentPlugins' "$i$suffix" $ConfigurationPath
-                if ($metadata) { Set-IniValue 'ContentPlugins' "$($i + 1)$suffix" $metadata $ConfigurationPath }
-                [void][TCUNCGuardIniNative]::WritePrivateProfileString('ContentPlugins', "$i$suffix", $null, $ConfigurationPath)
+    $colors = $sections['Colors']
+    $filterKeys = @($colors.Keys | Where-Object { $_ -match '^ColorFilter\d+.*$' })
+    $indices = @($colors.Keys | Where-Object { $_ -match '^ColorFilter\d+$' } |
+        ForEach-Object { [int]($_ -replace '^ColorFilter', '') } | Sort-Object)
+    foreach ($key in $filterKeys) { Write-IniValue 'Colors' $key $null }
+    Write-IniValue 'Colors' 'ColorFilter1' ">${searchName}"
+    Write-IniValue 'Colors' 'ColorFilter1Color' '0'
+    $destination = 2
+    foreach ($index in $indices) {
+        if ($colors["ColorFilter${index}"] -eq ">${searchName}") { continue }
+        foreach ($key in $filterKeys) {
+            if ($key -match "^ColorFilter${index}(\D.*)?$") {
+                Write-IniValue 'Colors' "ColorFilter${destination}$($Matches[1])" $colors[$key]
             }
-            [void][TCUNCGuardIniNative]::WritePrivateProfileString('ContentPlugins', "$i", $null, $ConfigurationPath)
         }
-        Set-IniValue 'ContentPlugins' '0' '%COMMANDER_PATH%\Plugins\wdx\Autorun\Autorun.wdx' $ConfigurationPath
-    }
-
-    # Autorun is a content plugin, so merely registering Autorun.wdx does not
-    # make Total Commander call it at startup. Autorun's documented loading
-    # mechanism is a saved plugin search referenced by a file-color filter.
-    Set-IniValue 'Searches' 'Autorun_SearchFor' '' $ConfigurationPath
-    Set-IniValue 'Searches' 'Autorun_SearchIn' '' $ConfigurationPath
-    Set-IniValue 'Searches' 'Autorun_SearchText' '' $ConfigurationPath
-    Set-IniValue 'Searches' 'Autorun_SearchFlags' '0|000002000020|||||||||0000|||' $ConfigurationPath
-    Set-IniValue 'Searches' 'Autorun_plugin' '"autorun.Autorun" = 1' $ConfigurationPath
-
-    $hasAutorunColor = $false
-    for ($i = 1; $i -le 200; $i++) {
-        if ((Get-IniValue 'Colors' "ColorFilter$i" $ConfigurationPath) -eq '>Autorun') {
-            $hasAutorunColor = $true
-            break
-        }
-    }
-    if (-not $hasAutorunColor) {
-        for ($i = 200; $i -ge 1; $i--) {
-            $filter = Get-IniValue 'Colors' "ColorFilter$i" $ConfigurationPath
-            if (-not $filter) { continue }
-            Set-IniValue 'Colors' "ColorFilter$($i + 1)" $filter $ConfigurationPath
-            $color = Get-IniValue 'Colors' "ColorFilter${i}Color" $ConfigurationPath
-            if ($color) { Set-IniValue 'Colors' "ColorFilter$($i + 1)Color" $color $ConfigurationPath }
-            [void][TCUNCGuardIniNative]::WritePrivateProfileString('Colors', "ColorFilter$i", $null, $ConfigurationPath)
-            [void][TCUNCGuardIniNative]::WritePrivateProfileString('Colors', "ColorFilter${i}Color", $null, $ConfigurationPath)
-        }
-        Set-IniValue 'Colors' 'ColorFilter1' '>Autorun' $ConfigurationPath
-        Set-IniValue 'Colors' 'ColorFilter1Color' '0' $ConfigurationPath
+        $destination++
     }
 }
 
@@ -451,15 +477,17 @@ function Ensure-AutorunConfig([string]$ConfigPath) {
     if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
         $cfg = Read-TextFilePreservingEncoding $ConfigPath
         $newline = if ($cfg.Text -match "`r`n") { "`r`n" } elseif ($cfg.Text -match "`n") { "`n" } else { "`r`n" }
-        $updated = [regex]::Replace($cfg.Text, '(?im)^[^\r\n]*(?:TCUNCGuard\.dll|TCUNCGuardStop)[^\r\n]*(?:\r\n|\n|\r)?', '')
-        $pragmaMatch = [regex]::Match($updated, '(?im)^[^\r\n]*Pragma AutorunFinalizeSection[^\r\n]*(?:\r\n|\n|\r)?')
+        $updated = [regex]::Replace($cfg.Text, '(?im)^[ \t]*(?:LoadLibrary[ \t]+"[^"\r\n]*[\\/]TCUNCGuard\.dll(?:64)?"|TCUNCGuardStop)[ \t]*(?:#[^\r\n]*)?(?:\r\n|\n|\r|$)', '')
+        $pragmaPattern = '(?im)^[ \t]*Pragma[ \t]+AutorunFinalizeSection[ \t]*(?:#[^\r\n]*)?(?:\r\n|\n|\r|$)'
+        $pragmaMatch = [regex]::Match($updated, $pragmaPattern)
         if ($pragmaMatch.Success) {
             $updated = $updated.Insert($pragmaMatch.Index, $loadLine + $newline)
-            $pragmaAfter = [regex]::Match($updated, '(?im)^[^\r\n]*Pragma AutorunFinalizeSection[^\r\n]*(?:\r\n|\n|\r)?')
-            $updated = $updated.Insert($pragmaAfter.Index + $pragmaAfter.Length, $stopLine + $newline)
+            $pragmaAfter = [regex]::Match($updated, $pragmaPattern)
+            $separator = if ($pragmaAfter.Value.EndsWith("`n") -or $pragmaAfter.Value.EndsWith("`r")) { '' } else { $newline }
+            $updated = $updated.Insert($pragmaAfter.Index + $pragmaAfter.Length, $separator + $stopLine + $newline)
         } else {
             if ($updated -and -not ($updated.EndsWith("`n") -or $updated.EndsWith("`r"))) { $updated += $newline }
-            $updated += $loadLine + $newline + $newline + $pragmaLine + $newline + $stopLine + $newline
+            $updated += $loadLine + $newline + $pragmaLine + $newline + $stopLine + $newline
         }
         if ($updated -ne $cfg.Text) {
             $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
@@ -475,11 +503,12 @@ function Ensure-AutorunConfig([string]$ConfigPath) {
         }
     } else {
         $encoding = [Text.UnicodeEncoding]::new($false, $true, $true)
-        $content = $loadLine + "`r`n`r`n" + $pragmaLine + "`r`n" + $stopLine + "`r`n"
+        $content = $loadLine + "`r`n" + $pragmaLine + "`r`n" + $stopLine + "`r`n"
         Write-TextFilePreservingEncoding $ConfigPath $content $encoding $true
     }
 }
 
+$registrationStarted = $false
 try {
     $script:InstallationStage = 'Installing or checking Autorun'
     Install-AutorunIfNeeded
@@ -497,14 +526,24 @@ try {
     }
     $moduleTarget = Join-Path $autorunTarget 'Plugins\TCUNCGuard.dll64'
     $moduleExisted = Test-Path -LiteralPath $moduleTarget -PathType Leaf
+    $moduleBackup = $null
+    if ($moduleExisted) {
+        $moduleBackup = "${moduleTarget}.tcuncguard-transaction-${stamp}.bak"
+        Copy-Item -LiteralPath $moduleTarget -Destination $moduleBackup -ErrorAction Stop
+    }
 
     $script:InstallationStage = 'Registering Autorun in Wincmd.ini'
+    $registrationStarted = $true
     Ensure-AutorunRegistration $IniPath
     $script:InstallationStage = 'Updating autorun.cfg'
     Ensure-AutorunConfig $autorunCfg
     $script:InstallationStage = 'Copying TCUNCGuard.dll64'
     New-Item -ItemType Directory -Path (Split-Path -Parent $moduleTarget) -Force | Out-Null
     Copy-Item -LiteralPath $modulePayload -Destination $moduleTarget -Force
+    if ((Get-FileHash -LiteralPath $modulePayload -Algorithm SHA256).Hash -ne
+        (Get-FileHash -LiteralPath $moduleTarget -Algorithm SHA256).Hash) {
+        throw 'The copied TCUNCGuard module did not match the installer payload.'
+    }
 
     $script:InstallationStage = 'Installation completed'
     $successText = @(
@@ -521,19 +560,38 @@ try {
     Write-Host $successText -ForegroundColor Green
     Write-ResultFile $successText
 } catch {
-    if ($iniBackup -and (Test-Path -LiteralPath $iniBackup)) {
-        Copy-Item -LiteralPath $iniBackup -Destination $IniPath -Force -ErrorAction SilentlyContinue
+    $installError = $_
+    $rollbackErrors = [Collections.Generic.List[string]]::new()
+    # No configuration has been changed if preparing a backup failed.
+    if ($registrationStarted) {
+        foreach ($restore in @(
+            @{ Backup = $iniBackup; Target = $IniPath },
+            @{ Backup = $cfgBackup; Target = $autorunCfg },
+            @{ Backup = $moduleBackup; Target = $moduleTarget }
+        )) {
+            if ($restore.Backup) {
+                try {
+                    Copy-Item -LiteralPath $restore.Backup -Destination $restore.Target -Force -ErrorAction Stop
+                } catch {
+                    $rollbackErrors.Add("Could not restore '$($restore.Target)' from '$($restore.Backup)': $($_.Exception.Message)")
+                }
+            }
+        }
+        foreach ($created in @(
+            @{ Existed = $cfgExisted; Target = $autorunCfg },
+            @{ Existed = $moduleExisted; Target = $moduleTarget }
+        )) {
+            if (-not $created.Existed -and (Test-Path -LiteralPath $created.Target)) {
+                try { Remove-Item -LiteralPath $created.Target -Force -ErrorAction Stop }
+                catch { $rollbackErrors.Add("Could not remove '$($created.Target)': $($_.Exception.Message)") }
+            }
+        }
     }
-    if ($autorunCfg -and -not $cfgExisted -and (Test-Path -LiteralPath $autorunCfg)) {
-        Remove-Item -LiteralPath $autorunCfg -Force -ErrorAction SilentlyContinue
+    if ($rollbackErrors.Count) {
+        throw ($installError.Exception.Message + [Environment]::NewLine +
+            'Rollback was incomplete: ' + ($rollbackErrors -join '; '))
     }
-    if ($cfgBackup -and (Test-Path -LiteralPath $cfgBackup)) {
-        Copy-Item -LiteralPath $cfgBackup -Destination $autorunCfg -Force -ErrorAction SilentlyContinue
-    }
-    if ($moduleTarget -and -not $moduleExisted -and (Test-Path -LiteralPath $moduleTarget)) {
-        Remove-Item -LiteralPath $moduleTarget -Force -ErrorAction SilentlyContinue
-    }
-    throw
+    throw $installError
 } finally {
     if (Test-Path -LiteralPath $downloadRoot) {
         Remove-Item -LiteralPath $downloadRoot -Recurse -Force -ErrorAction SilentlyContinue

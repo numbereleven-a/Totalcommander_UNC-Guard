@@ -27,9 +27,9 @@ int main() {
   Expect(LR"(с:)", true, LR"(c:)");
   Expect(LR"(C:\Windows)", false, LR"(C:\Windows)");
   Expect(LR"(folder\с:\Windows)", false, LR"(folder\с:\Windows)");
-  Expect(LR"(\\ph2-433-24324\с$)", true, LR"(\\ph2-433-24324\c$)");
-  Expect(LR"(\\ph2-433-24324\С$\Windows)", true,
-         LR"(\\ph2-433-24324\C$\Windows)");
+  Expect(LR"(\\server\с$)", true, LR"(\\server\c$)");
+  Expect(LR"(\\server\С$\Windows)", true,
+         LR"(\\server\C$\Windows)");
   Expect(LR"(\\?\UNC\server\с$\Temp)", true,
          LR"(\\?\UNC\server\c$\Temp)");
   Expect(LR"(\\server\c$)", false, LR"(\\server\c$)");

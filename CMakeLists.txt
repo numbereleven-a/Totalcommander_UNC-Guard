@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(TCUNCGuard VERSION 0.2 LANGUAGES CXX)
+project(TCUNCGuard VERSION 0.2.1 LANGUAGES CXX RC)
 
 if(NOT WIN32)
     message(FATAL_ERROR "TCUNCGuard supports Windows only.")

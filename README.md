@@ -2,7 +2,7 @@
 
 [Русская версия](README.ru.md)
 
-TCUNCGuard 0.2 is an experimental Windows x64 module for the external
+TCUNCGuard 0.2.1 is an experimental Windows x64 module for the external
 Autorun WDX plugin for Total Commander. Before the path bar processes Enter,
 it replaces a Cyrillic `с` when it is used as a drive letter or as the drive
 letter of an administrative UNC share.
@@ -39,6 +39,13 @@ ctest --test-dir build -C Release --output-on-failure
 
 The resulting module has the name `TCUNCGuard.dll64`.
 
+`build_release.ps1` performs a clean Release build, runs the automated tests,
+checks the DLL version, tests package installation and rollback, and creates
+`artifacts/TCUNCGuard-<version>-x64.zip`. Existing artifacts are never overwritten.
+Pass `-CMake` and `-CTest` if these programs are not available on PATH.
+The optional `tests/total_commander_smoke.ps1` checks loading in an isolated
+Total Commander process using explicit executable, Autorun, and module paths.
+
 ## Installation
 
 1. Close all Total Commander processes.
@@ -55,8 +62,8 @@ When `Wincmd.ini` exists beside `TOTALCMD64.EXE`, that portable/shared
 configuration takes precedence over a profile copy in `%APPDATA%`.
 
 On a multi-user computer, run the installer once under each Windows account.
-The Autorun files may be shared, but each account has its own `Wincmd.ini`.
-The installer resolves that account's active configuration before requesting
+The Autorun files and `Wincmd.ini` may be shared or separate for each account.
+The installer selects the configuration before requesting
 administrator privileges. On failure it reports the exact stage, reason,
 account, Total Commander path, and `Wincmd.ini` path that were detected.
 Redirected Windows profiles and `Wincmd.ini` files on UNC network shares are
@@ -93,6 +100,11 @@ TCUNCGuard commands and module; the external Autorun installation is preserved.
   continuously while it is being typed.
 - Custom Total Commander builds or future UI changes may require compatibility
   updates.
+- Shortcuts with an explicit `/i=` setting may use a different INI from automatic
+  detection. In that case pass `-IniPath` to `Install_TCUNCGuard.ps1` using the
+  configuration path shown in Total Commander's About dialog.
+- INI sections using `RedirectSection` are detected before registration and
+  reported as unsupported; the installer does not silently update an inactive section.
 
 ## License
 
